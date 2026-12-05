@@ -12,11 +12,12 @@ import os
 from pathlib import Path
 import time
 
-from telegram import BotCommand, Update
+from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ParseMode
 from telegram.error import TelegramError
 from telegram.ext import (
     Application,
+    CallbackQueryHandler,
     CommandHandler,
     ContextTypes,
     Defaults,
@@ -24,7 +25,7 @@ from telegram.ext import (
 
 from .checks import check as run_check
 from .config import Config, NetworkConfig
-from .models import KINDS, Host
+from .models import GROUPS, KINDS, Host, group_title, parse_group
 from .monitor import Monitor
 from .notify import Notifier, format_event
 from .report import file_name, has_activity, period_label, report_rows, write_xlsx
@@ -43,6 +44,7 @@ COMMANDS = [
     BotCommand("scan_add", "Найти и добавить узлы: /scan_add [сеть|CIDR]"),
     BotCommand("add", "Добавить узел: /add имя адрес [icmp|tcp|http] [порт] [интервал]"),
     BotCommand("remove", "Удалить узел: /remove имя"),
+    BotCommand("group", "Перевести узел в группу: /group имя пк|сайт"),
     BotCommand("enable", "Включить проверки: /enable имя"),
     BotCommand("disable", "Отключить проверки: /disable имя"),
     BotCommand("mute", "Отключить оповещения"),
@@ -54,14 +56,17 @@ COMMANDS = [
 
 HELP_TEXT = (
     "<b>netmon</b> — мониторинг узлов локальной сети.\n\n"
+    "Узлы делятся на группы: <b>ПК</b> и <b>сайты</b>. У них разный интервал\n"
+    "проверки (по умолчанию 60 с и 3600 с) — текущие значения в /settings.\n\n"
     "Команды:\n"
     "/status — состояние узлов, сгруппировано по сетям\n"
     "/down — только недоступные узлы\n"
     "/check [имя|адрес] — проверить сейчас (без аргумента — все узлы)\n"
     "/scan [сеть|CIDR] — найти живые узлы в подсети\n"
     "/scan_add [сеть|CIDR] — найти и добавить их в мониторинг\n"
-    "/add имя адрес [icmp|tcp|http] [порт] [интервал] — добавить узел\n"
+    "/add имя адрес [icmp|tcp|http] [порт] [интервал] — добавить узел (группа выбирается кнопкой)\n"
     "/remove имя — удалить узел\n"
+    "/group имя пк|сайт — перевести узел в другую группу\n"
     "/disable имя, /enable имя — пауза и возобновление проверок\n"
     "/mute, /unmute — отключить и включить оповещения\n"
     "/report [дней] — отчёт Excel: первое включение и последнее выключение по дням\n"
@@ -108,7 +113,7 @@ def _host_emoji(host: Host) -> str:
     return "🟡" if host.consecutive_failures else "🟢"
 
 
-def _fmt_host(host: Host, default_interval: int = 60, flap_threshold: int = 2) -> str:
+def _fmt_host(host: Host, interval: int = 60, flap_threshold: int = 2) -> str:
     title = f"<b>{html.escape(host.name)}</b>"
     # Если узел назван по адресу, не дублируем одно и то же.
     if host.target.strip() != host.name.strip():
@@ -132,7 +137,6 @@ def _fmt_host(host: Host, default_interval: int = 60, flap_threshold: int = 2) -
         if host.detail:
             extras.append(html.escape(host.detail[:120]))
     # Данные устарели — значит, проверки почему-то не идут.
-    interval = host.interval or default_interval
     if host.checked_at and time.time() - host.checked_at > max(180, interval * 3):
         extras.append(f"⚠️ проверок нет {_human_duration(time.time() - host.checked_at)}")
     if not host.enabled:
@@ -155,6 +159,16 @@ def _live_line(address: str, latency: float | None, name: str) -> str:
 def _status_sort_key(host: Host) -> tuple[int, str]:
     rank = {False: 0, None: 1, True: 2}
     return rank[host.ok], host.name.lower()
+
+
+def _group_sections(hosts: list[Host]) -> list[tuple[str, list[Host]]]:
+    """Узлы по категориям: сначала ПК, затем сайты."""
+    sections: list[tuple[str, list[Host]]] = []
+    for key in GROUPS:
+        items = [host for host in hosts if (host.group or "pc") == key]
+        if items:
+            sections.append((key, items))
+    return sections
 
 
 def _group_by_network(
@@ -219,7 +233,8 @@ def _settings_text(config: Config, clock: Clock, storage: Storage) -> str:
         "<b>Настройки, с которыми бот запущен</b>\n"
         f"Файл: <code>{html.escape(config.source or 'config.yaml')}</code>\n"
         "Изменения в файле подхватываются только после перезапуска.\n\n"
-        f"Проверка узлов: каждые {monitor.default_interval} с (таймаут {monitor.timeout:g} с)\n"
+        f"Проверка ПК: каждые {monitor.default_interval} с (таймаут {monitor.timeout:g} с)\n"
+        f"Проверка сайтов: каждые {monitor.site_interval} с\n"
         f"Тревога после {monitor.flap_threshold} неудач подряд\n"
         f"Повтор о недоступных: {repeat}\n"
         f"Уведомления: {clock.describe()}\n"
@@ -299,17 +314,30 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 
     down = sum(1 for host in hosts if host.ok is False)
     known = [host for host in hosts if host.ok is not None]
+    pc_count = sum(1 for host in hosts if (host.group or "pc") == "pc")
     blocks = [
-        f"Узлов: {len(hosts)}, доступно {len(known) - down} из {len(known)}, проблемных {down}"
+        f"Узлов: {len(hosts)} (ПК {pc_count}, сайтов {len(hosts) - pc_count}), "
+        f"доступно {len(known) - down} из {len(known)}, проблемных {down}"
         f"\n{_freshness_line(hosts, config.monitor.default_interval)}"
         f"\nУведомления: {clock.describe()}"
     ]
-    for title, items in _group_by_network(sorted(hosts, key=_status_sort_key), config.networks):
-        lines = "\n".join(
-            _fmt_host(host, config.monitor.default_interval, config.monitor.flap_threshold)
-            for host in items
-        )
-        blocks.append(f"<b>Сеть: {html.escape(title)}</b> ({len(items)})\n{lines}")
+    for key, items in _group_sections(sorted(hosts, key=_status_sort_key)):
+        icon = "🖥" if key == "pc" else "🌐"
+        blocks.append(f"<b>{icon} {group_title(key)}</b> ({len(items)})")
+        if key == "pc":
+            # Внутри ПК сохраняем разбивку по сетям.
+            for title, net_items in _group_by_network(items, config.networks):
+                lines = "\n".join(
+                    _fmt_host(host, config.host_interval(host), config.monitor.flap_threshold)
+                    for host in net_items
+                )
+                blocks.append(f"<b>Сеть: {html.escape(title)}</b> ({len(net_items)})\n{lines}")
+        else:
+            lines = "\n".join(
+                _fmt_host(host, config.host_interval(host), config.monitor.flap_threshold)
+                for host in items
+            )
+            blocks.append(lines)
     await update.message.reply_text("\n\n".join(blocks))
 
 
@@ -334,12 +362,15 @@ async def cmd_down(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not hosts:
         await update.message.reply_text("🔴 Недоступных узлов нет.")
         return
-    await update.message.reply_text(
-        "\n".join(
-            _fmt_host(host, config.monitor.default_interval, config.monitor.flap_threshold)
-            for host in hosts
+    blocks: list[str] = []
+    for key, items in _group_sections(sorted(hosts, key=lambda host: host.name.lower())):
+        icon = "🖥" if key == "pc" else "🌐"
+        lines = "\n".join(
+            _fmt_host(host, config.host_interval(host), config.monitor.flap_threshold)
+            for host in items
         )
-    )
+        blocks.append(f"<b>{icon} {group_title(key)}</b> ({len(items)})\n{lines}")
+    await update.message.reply_text("\n\n".join(blocks))
 
 
 async def cmd_check(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -412,11 +443,103 @@ async def cmd_add(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
 
     network = _network_for(address, config.networks)
-    storage.add_host(Host(name=name, address=address, kind=kind, port=port, interval=interval, network=network))
-    suffix = f", сеть: {network}" if network else ""
+    context.user_data["pending_add"] = {
+        "name": name,
+        "address": address,
+        "kind": kind,
+        "port": port,
+        "interval": interval,
+        "network": network,
+        "kind_given": len(args) > 2,
+        "at": time.time(),
+    }
+    details = f"проверка: {kind}"
+    if network:
+        details += f", сеть: {network}"
     await update.message.reply_text(
-        f"Узел добавлен: <b>{html.escape(name)}</b> (<code>{html.escape(address)}</code>), "
-        f"проверка: {kind}{html.escape(suffix)}"
+        f"Узел <b>{html.escape(name)}</b> (<code>{html.escape(address)}</code>), {details}.\n"
+        "К какой группе отнести?",
+        reply_markup=_group_keyboard(),
+    )
+
+
+def _group_keyboard() -> InlineKeyboardMarkup:
+    """Кнопки выбора категории при добавлении узла."""
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("🖥 ПК", callback_data="add_group:pc"),
+                InlineKeyboardButton("🌐 Сайт", callback_data="add_group:site"),
+            ]
+        ]
+    )
+
+
+async def on_add_group(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Пользователь выбрал группу для только что добавленного узла."""
+    query = update.callback_query
+    await query.answer()
+    group = (query.data or "").split(":", 1)[-1]
+    pending = context.user_data.pop("pending_add", None)
+    if not pending:
+        await query.edit_message_text("Заявка устарела. Начните заново: /add имя адрес")
+        return
+    if time.time() - pending["at"] > 600:
+        await query.edit_message_text("Прошло больше 10 минут. Начните заново: /add имя адрес")
+        return
+    if group not in GROUPS:
+        await query.edit_message_text("Неизвестная группа. Начните заново: /add имя адрес")
+        return
+
+    config: Config = context.application.bot_data["config"]
+    storage: Storage = context.application.bot_data["storage"]
+    kind = pending["kind"]
+    if group == "site" and not pending["kind_given"] and kind == "icmp":
+        # Сайт по умолчанию проверяем по HTTP, а не пингом.
+        kind = "http"
+    host = Host(
+        name=pending["name"],
+        address=pending["address"],
+        kind=kind,
+        port=pending["port"],
+        interval=pending["interval"],
+        network=pending["network"],
+        group=group,
+    )
+    storage.add_host(host)
+    suffix = f", сеть: {pending['network']}" if pending["network"] else ""
+    await query.edit_message_text(
+        f"Узел добавлен: <b>{html.escape(host.name)}</b> (<code>{html.escape(host.address)}</code>)\n"
+        f"Группа: {group_title(group, plural=False)}, проверка: {kind}{html.escape(suffix)}, "
+        f"интервал: {config.host_interval(host)} с"
+    )
+
+
+async def cmd_group(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Перевести существующий узел в другую группу."""
+    config: Config = context.application.bot_data["config"]
+    storage: Storage = context.application.bot_data["storage"]
+    if not _is_admin(config, update):
+        await update.message.reply_text("Недостаточно прав.")
+        return
+    args = context.args or []
+    if len(args) < 2:
+        await update.message.reply_text("Использование: <code>/group имя пк|сайт</code>")
+        return
+    name, raw_group = args[0], args[1]
+    group = parse_group(raw_group)
+    if group is None:
+        await update.message.reply_text("Группа: <code>пк</code> или <code>сайт</code>.")
+        return
+    host = storage.get_host(name)
+    if host is None:
+        await update.message.reply_text(f"Узел <b>{html.escape(name)}</b> не найден.")
+        return
+    storage.set_group(host.name, group)
+    host.group = group
+    await update.message.reply_text(
+        f"Узел <b>{html.escape(host.name)}</b> теперь в группе «{group_title(group)}», "
+        f"проверка каждые {config.host_interval(host)} с."
     )
 
 
@@ -578,7 +701,9 @@ async def cmd_scan_add(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
                         renamed += 1
                 continue
             host_name = pick_name(storage, name, address)
-            storage.add_host(Host(name=host_name, address=address, network=network))
+            storage.add_host(
+                Host(name=host_name, address=address, network=network, group="pc")
+            )
             added_names.append(host_name)
             added_total += 1
         renamed_total += renamed
@@ -634,9 +759,10 @@ async def _post_init(app: Application) -> None:
 
     log.info("Окно уведомлений: %s", clock.describe())
     log.info(
-        "Узлов под наблюдением: %s (интервал %s с, порог %s)",
+        "Узлов под наблюдением: %s (ПК: %s с, сайты: %s с, порог %s)",
         len(storage.list_hosts(enabled_only=True)),
         config.monitor.default_interval,
+        config.monitor.site_interval,
         config.monitor.flap_threshold,
     )
     try:
@@ -710,6 +836,8 @@ def create_app(config: Config, storage: Storage) -> Application:
     app.add_handler(CommandHandler(["scan_add", "scanadd"], cmd_scan_add))
     app.add_handler(CommandHandler("add", cmd_add))
     app.add_handler(CommandHandler(["remove", "del"], cmd_remove))
+    app.add_handler(CommandHandler("group", cmd_group))
+    app.add_handler(CallbackQueryHandler(on_add_group, pattern=r"^add_group:"))
     app.add_handler(CommandHandler("enable", cmd_enable))
     app.add_handler(CommandHandler(["disable", "pause"], cmd_disable))
     app.add_handler(CommandHandler("mute", cmd_mute))

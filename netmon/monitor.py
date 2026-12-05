@@ -55,7 +55,11 @@ class Monitor:
     # --------------------------------------------------------------- основной
 
     async def run(self) -> None:
-        log.info("Мониторинг запущен (интервал по умолчанию %ss)", self.config.monitor.default_interval)
+        log.info(
+            "Мониторинг запущен (ПК: %s с, сайты: %s с)",
+            self.config.monitor.default_interval,
+            self.config.monitor.site_interval,
+        )
         while not self._stop.is_set():
             try:
                 await self._tick()
@@ -101,7 +105,7 @@ class Monitor:
         events: list[Event] = []
 
         for probed, result in pairs:
-            interval = probed.interval or self.config.monitor.default_interval
+            interval = self.config.host_interval(probed)
             self._next_due[probed.name] = now + interval
 
             stored = self.storage.get_host(probed.name)

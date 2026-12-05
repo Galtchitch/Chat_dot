@@ -8,7 +8,7 @@ import time
 from collections.abc import Iterable
 from pathlib import Path
 
-from .models import Host
+from .models import Host, parse_group
 
 MAX_OUTBOX = 500
 
@@ -25,6 +25,7 @@ CREATE TABLE IF NOT EXISTS hosts (
     timeout              REAL,
     enabled              INTEGER NOT NULL DEFAULT 1,
     network              TEXT NOT NULL DEFAULT '',
+    category             TEXT NOT NULL DEFAULT 'pc',
     ok                   INTEGER,
     consecutive_failures INTEGER NOT NULL DEFAULT 0,
     changed_at           REAL,
@@ -71,6 +72,7 @@ def _row_to_host(row: sqlite3.Row) -> Host:
         timeout=row["timeout"],
         enabled=bool(row["enabled"]),
         network=row["network"] or "",
+        group=row["category"] or "pc",
         ok=None if row["ok"] is None else bool(row["ok"]),
         consecutive_failures=row["consecutive_failures"],
         changed_at=row["changed_at"],
@@ -104,6 +106,11 @@ class Storage:
             self._conn.execute("ALTER TABLE hosts ADD COLUMN network TEXT NOT NULL DEFAULT ''")
         if "checked_at" not in columns:
             self._conn.execute("ALTER TABLE hosts ADD COLUMN checked_at REAL")
+        if "category" not in columns:
+            # Все узлы, добавленные до появления категорий, — обычные ПК.
+            self._conn.execute(
+                "ALTER TABLE hosts ADD COLUMN category TEXT NOT NULL DEFAULT 'pc'"
+            )
 
     def close(self) -> None:
         with self._lock:
@@ -123,8 +130,8 @@ class Storage:
                 if self._conn.execute("SELECT 1 FROM hosts WHERE name = ?", (name,)).fetchone():
                     continue
                 self._conn.execute(
-                    "INSERT INTO hosts (name, address, kind, port, interval, timeout, network, enabled)"
-                    " VALUES (?, ?, ?, ?, ?, ?, ?, 1)",
+                    "INSERT INTO hosts (name, address, kind, port, interval, timeout, network, category, enabled)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)",
                     (
                         name,
                         address,
@@ -133,6 +140,7 @@ class Storage:
                         raw.get("interval"),
                         raw.get("timeout"),
                         str(raw.get("network") or ""),
+                        parse_group(str(raw.get("group") or "")) or "pc",
                     ),
                 )
                 added += 1
@@ -167,8 +175,8 @@ class Storage:
         with self._lock:
             self._conn.execute(
                 """
-                INSERT INTO hosts (name, address, kind, port, interval, timeout, network, enabled)
-                VALUES (?, ?, ?, ?, ?, ?, ?, 1)
+                INSERT INTO hosts (name, address, kind, port, interval, timeout, network, category, enabled)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)
                 ON CONFLICT(name) DO UPDATE SET
                     address              = excluded.address,
                     kind                 = excluded.kind,
@@ -176,6 +184,7 @@ class Storage:
                     interval             = excluded.interval,
                     timeout              = excluded.timeout,
                     network              = excluded.network,
+                    category             = excluded.category,
                     enabled              = 1,
                     ok                   = NULL,
                     consecutive_failures = 0,
@@ -192,6 +201,7 @@ class Storage:
                     host.interval,
                     host.timeout,
                     host.network or "",
+                    host.group or "pc",
                 ),
             )
             self._conn.commit()
@@ -207,6 +217,16 @@ class Storage:
             cursor = self._conn.execute(
                 "UPDATE hosts SET enabled = ? WHERE name = ? COLLATE NOCASE",
                 (1 if enabled else 0, name),
+            )
+            self._conn.commit()
+        return cursor.rowcount > 0
+
+    def set_group(self, name: str, group: str) -> bool:
+        """Перевести узел в другую категорию (``pc``/``site``)."""
+        with self._lock:
+            cursor = self._conn.execute(
+                "UPDATE hosts SET category = ? WHERE name = ? COLLATE NOCASE",
+                (group, name),
             )
             self._conn.commit()
         return cursor.rowcount > 0

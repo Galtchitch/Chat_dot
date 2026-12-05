@@ -21,7 +21,8 @@ telegram:
   ca_bundle: ""
 
 monitor:
-  default_interval: 60      # как часто проверять узлы, секунды
+  default_interval: 60      # как часто проверять ПК, секунды
+  site_interval: 3600       # как часто проверять сайты, секунды
   timeout: 3                # таймаут одной проверки, секунды
   workers: 32               # сколько проверок выполнять параллельно
   flap_threshold: 2         # сколько неудач подряд до оповещения «недоступен»
@@ -49,6 +50,7 @@ networks:
 
 # Узлы добавляются в базу при первом запуске.
 # Поле network необязательно: если не указать, сеть определится по адресу.
+# Поле group: pc (обычный ПК, по умолчанию) или site (сайт, проверяется реже).
 hosts:
   - name: gw-124
     address: 192.168.124.1
@@ -67,5 +69,9 @@ hosts:
     port: 8080
     interval: 120
     network: "Сеть 147"
+  - name: example.com
+    address: https://example.com
+    kind: http
+    group: site
 
 database: data/netmon.sqlite3

@@ -26,6 +26,8 @@ class TelegramConfig:
 @dataclass
 class MonitorConfig:
     default_interval: int = 60
+    #: Интервал проверки сайтов (ПК используют ``default_interval``).
+    site_interval: int = 3600
     timeout: float = 3.0
     workers: int = 32
     flap_threshold: int = 2
@@ -67,6 +69,14 @@ class Config:
     seed_hosts: list[dict[str, Any]] = field(default_factory=list)
     #: Файл, из которого прочитаны настройки (для /settings и журнала).
     source: str = ""
+
+    def host_interval(self, host) -> int:
+        """Интервал проверки узла: свой, для сайта или общий для ПК."""
+        if host.interval:
+            return int(host.interval)
+        if (getattr(host, "group", "pc") or "pc") == "site":
+            return int(self.monitor.site_interval)
+        return int(self.monitor.default_interval)
 
 
 def load_dotenv(path: str | Path = ".env") -> None:
@@ -149,6 +159,7 @@ def load_config(path: str | Path | None = None) -> Config:
 
     monitor = MonitorConfig(
         default_interval=max(5, _as_int(mon_raw.get("default_interval"), 60)),
+        site_interval=max(5, _as_int(mon_raw.get("site_interval"), 3600)),
         timeout=max(0.5, _as_float(mon_raw.get("timeout"), 3.0)),
         workers=max(1, _as_int(mon_raw.get("workers"), 32)),
         flap_threshold=max(1, _as_int(mon_raw.get("flap_threshold"), 2)),

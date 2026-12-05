@@ -326,6 +326,83 @@ class StorageTest(unittest.TestCase):
         self.storage.remove_outbox([items[0][0]])
         self.assertEqual([item[3] for item in self.storage.list_outbox()], ["up"])
 
+    def test_group_defaults_to_pc_and_can_change(self) -> None:
+        self.storage.add_host(Host(name="pc1", address="10.0.0.1"))
+        self.assertEqual(self.storage.get_host("pc1").group, "pc")
+
+        self.storage.add_host(Host(name="site1", address="example.com", group="site"))
+        self.assertEqual(self.storage.get_host("site1").group, "site")
+
+        self.assertTrue(self.storage.set_group("site1", "pc"))
+        self.assertEqual(self.storage.get_host("site1").group, "pc")
+        self.assertFalse(self.storage.set_group("нет-такого", "site"))
+
+    def test_migration_marks_old_hosts_as_pc(self) -> None:
+        import sqlite3
+
+        path = Path(self.tmp.name) / "old.sqlite3"
+        conn = sqlite3.connect(path)
+        conn.execute(
+            "CREATE TABLE hosts ("
+            " name TEXT PRIMARY KEY, address TEXT NOT NULL,"
+            " kind TEXT NOT NULL DEFAULT 'icmp', port INTEGER, interval INTEGER,"
+            " timeout REAL, enabled INTEGER NOT NULL DEFAULT 1,"
+            " ok INTEGER, consecutive_failures INTEGER NOT NULL DEFAULT 0,"
+            " changed_at REAL, last_notified REAL, latency REAL,"
+            " detail TEXT NOT NULL DEFAULT '')"
+        )
+        conn.execute("INSERT INTO hosts (name, address) VALUES ('old', '10.0.0.1')")
+        conn.commit()
+        conn.close()
+
+        storage = Storage(path)
+        self.addCleanup(storage.close)
+        self.assertEqual(storage.get_host("old").group, "pc")
+
+
+class GroupsTest(unittest.TestCase):
+    def test_parse_group(self) -> None:
+        from netmon.models import parse_group
+
+        self.assertEqual(parse_group("ПК"), "pc")
+        self.assertEqual(parse_group(" pc "), "pc")
+        self.assertEqual(parse_group("сайты"), "site")
+        self.assertEqual(parse_group("Site"), "site")
+        self.assertIsNone(parse_group("роутер"))
+
+    def test_group_titles(self) -> None:
+        from netmon.models import group_title
+
+        self.assertEqual(group_title("pc"), "ПК")
+        self.assertEqual(group_title("site"), "Сайты")
+        self.assertEqual(group_title("site", plural=False), "Сайт")
+
+    def test_host_interval_depends_on_group(self) -> None:
+        config = Config()
+        self.assertEqual(config.host_interval(Host(name="pc", address="10.0.0.1")), 60)
+        self.assertEqual(
+            config.host_interval(Host(name="s", address="example.com", group="site")), 3600
+        )
+        # Свой интервал важнее группового.
+        self.assertEqual(
+            config.host_interval(
+                Host(name="s", address="example.com", group="site", interval=120)
+            ),
+            120,
+        )
+
+    def test_site_interval_from_config(self) -> None:
+        from netmon.config import load_config
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.yaml"
+            path.write_text("monitor:\n  site_interval: 1800\n", encoding="utf-8")
+            config = load_config(path)
+        self.assertEqual(config.monitor.site_interval, 1800)
+        self.assertEqual(
+            config.host_interval(Host(name="s", address="example.com", group="site")), 1800
+        )
+
 
 # ---------------------------------------------------------------- сканирование
 
@@ -502,6 +579,11 @@ class SettingsTest(unittest.TestCase):
         self.assertIn("07:00–22:30", text)
         self.assertIn("Сеть 124", text)
 
+    def test_shows_group_intervals(self) -> None:
+        text = self._text(90)
+        self.assertIn("Проверка ПК: каждые 60 с", text)
+        self.assertIn("Проверка сайтов: каждые 3600 с", text)
+
     def test_zero_means_no_reminders(self) -> None:
         self.assertIn("не напоминать", self._text(0))
 
@@ -537,12 +619,14 @@ class ReportTest(unittest.TestCase):
     DAY2 = datetime(2026, 3, 11)
 
     def _fill(self, storage: Storage) -> None:
-        for name, address, network in (
-            ("PC-1", "10.0.0.1", "Сеть 10"),
-            ("NAS", "10.0.0.2", "Сеть 10"),
-            ("SRV", "10.0.0.3", ""),
+        for name, address, network, group in (
+            ("PC-1", "10.0.0.1", "Сеть 10", "pc"),
+            ("NAS", "10.0.0.2", "Сеть 10", "site"),
+            ("SRV", "10.0.0.3", "", "pc"),
         ):
-            storage.add_host(Host(name=name, address=address, network=network))
+            storage.add_host(
+                Host(name=name, address=address, network=network, group=group)
+            )
         self._state(storage, "PC-1", True)
         self._state(storage, "SRV", False)
         storage.add_event(self.DAY1.replace(hour=8, minute=5).timestamp(), "PC-1", "up")
@@ -616,6 +700,17 @@ class ReportTest(unittest.TestCase):
         self.assertEqual(by_name["SRV"].status, "недоступен")
         self.assertEqual(by_name["NAS"].status, "нет данных", "узел ещё ни разу не проверялся")
 
+    def test_group_column(self) -> None:
+        from netmon.report import report_rows
+
+        storage = make_storage(self)
+        self._fill(storage)
+        rows = report_rows(storage, self.DAY1.date(), self.DAY1.date(), networks=self._networks())
+
+        by_name = {row.name: row for row in rows}
+        self.assertEqual(by_name["PC-1"].group, "ПК")
+        self.assertEqual(by_name["NAS"].group, "Сайт")
+
     def test_empty_period(self) -> None:
         from netmon.report import report_rows
 
@@ -656,15 +751,16 @@ class ReportTest(unittest.TestCase):
         self.assertEqual(sheet.max_row, 4 + len(rows))
         self.assertEqual(sheet["A5"].value, 1)
         self.assertEqual(sheet["B5"].value.date(), self.DAY1.date())
-        self.assertEqual(sheet["C5"].value, "Сеть 10")
-        self.assertEqual(sheet["D5"].value, "NAS")
-        self.assertEqual(sheet["E5"].value, "10.0.0.2")
-        self.assertEqual(sheet["F5"].value, "нет данных")
-        self.assertEqual(sheet["G5"].value.strftime("%H:%M"), "07:00")
-        self.assertIsNone(sheet["H5"].value)
-        self.assertEqual(sheet["F6"].value, "в сети", "строка PC-1")
-        self.assertEqual(sheet["H6"].value.strftime("%H:%M"), "18:45")
-        self.assertIsNone(sheet["G7"].value, "у SRV переходов не было")
+        self.assertEqual(sheet["C5"].value, "Сайт")
+        self.assertEqual(sheet["D5"].value, "Сеть 10")
+        self.assertEqual(sheet["E5"].value, "NAS")
+        self.assertEqual(sheet["F5"].value, "10.0.0.2")
+        self.assertEqual(sheet["G5"].value, "нет данных")
+        self.assertEqual(sheet["H5"].value.strftime("%H:%M"), "07:00")
+        self.assertIsNone(sheet["I5"].value)
+        self.assertEqual(sheet["G6"].value, "в сети", "строка PC-1")
+        self.assertEqual(sheet["I6"].value.strftime("%H:%M"), "18:45")
+        self.assertIsNone(sheet["H7"].value, "у SRV переходов не было")
         self.assertEqual(sheet.freeze_panes, "A5")
 
 
@@ -845,7 +941,7 @@ class AppBuildTest(unittest.TestCase):
         config = Config()
         config.telegram.token = "123456:TESTTOKEN"
         app = create_app(config, make_storage(self))
-        self.assertEqual(len(app.handlers[0]), 16)
+        self.assertEqual(len(app.handlers[0]), 18)
 
         names = [command.command for command in COMMANDS]
         self.assertIn("report", names)

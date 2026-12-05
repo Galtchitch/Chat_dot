@@ -7,6 +7,7 @@ import ipaddress
 from pathlib import Path
 from typing import Any, BinaryIO, List, NamedTuple, Optional, Sequence
 
+from .models import group_title
 from .storage import Storage
 
 TITLE = "Отчёт по включениям и выключениям узлов"
@@ -14,6 +15,7 @@ TITLE = "Отчёт по включениям и выключениям узло
 COLUMNS = (
     "№",
     "Дата",
+    "Группа",
     "Сеть",
     "Имя компьютера",
     "IP",
@@ -32,6 +34,7 @@ class Row(NamedTuple):
 
     number: int
     date: dt.date
+    group: str
     network: str
     name: str
     address: str
@@ -112,6 +115,7 @@ def report_rows(
                 Row(
                     number=len(rows) + 1,
                     date=day,
+                    group=group_title(host.group, plural=False) if host else "",
                     network=network,
                     name=name,
                     address=address,
@@ -196,6 +200,7 @@ def write_xlsx(
             [
                 row.number,
                 row.date,
+                row.group or None,
                 row.network or None,
                 row.name,
                 row.address or None,
@@ -206,18 +211,18 @@ def write_xlsx(
         )
         row_index = sheet.max_row
         sheet.cell(row_index, 2).number_format = "DD.MM.YYYY"
-        sheet.cell(row_index, 7).number_format = "HH:MM:SS"
         sheet.cell(row_index, 8).number_format = "HH:MM:SS"
+        sheet.cell(row_index, 9).number_format = "HH:MM:SS"
         for column in range(1, len(COLUMNS) + 1):
             cell = sheet.cell(row_index, column)
             cell.border = border
             if column == 1:
                 cell.alignment = Alignment(horizontal="center")
-        status_cell = sheet.cell(row_index, 6)
+        status_cell = sheet.cell(row_index, 7)
         if row.status in status_fills:
             status_cell.fill = status_fills[row.status]
 
-    for index, width in enumerate((6, 12, 18, 26, 16, 16, 20, 22), 1):
+    for index, width in enumerate((6, 12, 10, 18, 26, 16, 16, 20, 22), 1):
         sheet.column_dimensions[get_column_letter(index)].width = width
     sheet.freeze_panes = f"A{header_row + 1}"
     sheet.auto_filter.ref = (

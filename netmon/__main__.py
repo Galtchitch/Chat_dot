@@ -276,8 +276,10 @@ def main(argv: list[str] | None = None) -> int:
         logger.info("Журнал: %s", log_path)
     logger.info("Конфигурация: %s", config.source or "config.yaml")
     logger.info(
-        "Проверка: каждые %s с, тревога после %s неудач, повтор о недоступных: %s",
+        "Проверка: ПК каждые %s с, сайты каждые %s с, тревога после %s неудач, "
+        "повтор о недоступных: %s",
         config.monitor.default_interval,
+        config.monitor.site_interval,
         config.monitor.flap_threshold,
         f"{config.monitor.down_repeat_minutes} мин"
         if config.monitor.down_repeat_minutes
