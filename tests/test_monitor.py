@@ -168,6 +168,13 @@ class MonitorTest(unittest.IsolatedAsyncioTestCase):
         await self._apply(OK)
         self.assertIsNotNone(self.storage.get_host("node").checked_at)
 
+    async def test_transitions_are_saved_to_history(self) -> None:
+        self._add()
+        await self._apply(FAIL, FAIL)
+        await self._apply(OK)
+        kinds = [kind for _at, _name, kind in self.storage.list_events(0.0)]
+        self.assertEqual(kinds, ["down", "up"])
+
     async def test_pending_failure_survives_and_counts(self) -> None:
         self._add()
         await self._apply(FAIL)
@@ -499,6 +506,112 @@ class SettingsTest(unittest.TestCase):
         self.assertIn("не напоминать", self._text(0))
 
 
+class EventsTest(unittest.TestCase):
+    def test_add_and_list(self) -> None:
+        storage = make_storage(self)
+        storage.add_event(100.0, "A", "up")
+        storage.add_event(200.0, "A", "down", "нет ответа")
+        self.assertEqual(storage.count_events(), 2)
+        self.assertEqual(storage.list_events(150.0), [(200.0, "A", "down")])
+        self.assertEqual(len(storage.list_events(0.0, 150.0)), 1)
+
+    def test_backfill_uses_last_transition_once(self) -> None:
+        storage = make_storage(self)
+        storage.add_host(Host(name="PC", address="10.0.0.1"))
+        storage.update_state(
+            "PC",
+            ok=True,
+            consecutive_failures=0,
+            latency=1.0,
+            detail="",
+            changed_at=400.0,
+            last_notified=None,
+        )
+        self.assertEqual(storage.backfill_events(), 1)
+        self.assertEqual(storage.backfill_events(), 0, "повторно история не дублируется")
+        self.assertEqual(storage.list_events(0.0), [(400.0, "PC", "up")])
+
+
+class ReportTest(unittest.TestCase):
+    DAY1 = datetime(2026, 3, 10)
+    DAY2 = datetime(2026, 3, 11)
+
+    def _fill(self, storage: Storage) -> None:
+        for name, address in (("PC-1", "10.0.0.1"), ("NAS", "10.0.0.2"), ("SRV", "10.0.0.3")):
+            storage.add_host(Host(name=name, address=address))
+        storage.add_event(self.DAY1.replace(hour=8, minute=5).timestamp(), "PC-1", "up")
+        storage.add_event(self.DAY1.replace(hour=9, minute=30).timestamp(), "PC-1", "down")
+        storage.add_event(self.DAY1.replace(hour=10, minute=0).timestamp(), "PC-1", "up")
+        storage.add_event(self.DAY1.replace(hour=18, minute=45).timestamp(), "PC-1", "down")
+        storage.add_event(self.DAY1.replace(hour=7, minute=0).timestamp(), "NAS", "up")
+        storage.add_event(self.DAY2.replace(hour=1, minute=15).timestamp(), "PC-1", "up")
+
+    def test_first_up_and_last_down(self) -> None:
+        from netmon.report import report_rows
+
+        storage = make_storage(self)
+        self._fill(storage)
+        rows = report_rows(storage, self.DAY1.date(), self.DAY2.date())
+
+        # Все узлы на каждый день: 3 узла × 2 дня.
+        self.assertEqual([row[0] for row in rows], [1, 2, 3, 4, 5, 6])
+        self.assertEqual(
+            [row[2] for row in rows], ["NAS", "PC-1", "SRV", "NAS", "PC-1", "SRV"]
+        )
+        nas, pc_day1, srv_day1, nas2, pc_day2, _srv2 = rows
+        self.assertEqual(nas[3].strftime("%H:%M"), "07:00")
+        self.assertIsNone(nas[4])
+        self.assertEqual(pc_day1[3].strftime("%H:%M"), "08:05", "первое включение за день")
+        self.assertEqual(pc_day1[4].strftime("%H:%M"), "18:45", "последнее выключение за день")
+        self.assertIsNone(srv_day1[3], "переходов не было — ячейка пустая")
+        self.assertIsNone(srv_day1[4])
+        self.assertEqual(pc_day2[3].strftime("%H:%M"), "01:15")
+        self.assertIsNone(pc_day2[4])
+        self.assertIsNone(nas2[3], "включён ещё с предыдущего дня")
+        self.assertIsNone(nas2[4])
+
+    def test_empty_period(self) -> None:
+        from netmon.report import report_rows
+
+        storage = make_storage(self)
+        self.assertEqual(report_rows(storage, self.DAY1.date(), self.DAY2.date()), [])
+
+    def test_has_activity(self) -> None:
+        from netmon.report import has_activity, report_rows
+
+        storage = make_storage(self)
+        storage.add_host(Host(name="SRV", address="10.0.0.9"))
+        rows = report_rows(storage, self.DAY1.date(), self.DAY1.date())
+        self.assertEqual(len(rows), 1)
+        self.assertFalse(has_activity(rows))
+
+        self._fill(storage)
+        self.assertTrue(has_activity(report_rows(storage, self.DAY1.date(), self.DAY1.date())))
+
+    def test_write_xlsx(self) -> None:
+        from openpyxl import load_workbook
+
+        from netmon.report import COLUMNS, report_rows, write_xlsx
+
+        storage = make_storage(self)
+        self._fill(storage)
+        rows = report_rows(storage, self.DAY1.date(), self.DAY2.date())
+        path = Path(self.tmp.name) / "report.xlsx"
+        write_xlsx(rows, path)
+
+        sheet = load_workbook(path).active
+        self.assertEqual([cell.value for cell in sheet[1]], list(COLUMNS))
+        self.assertEqual(sheet.max_row, 1 + len(rows))
+        self.assertEqual(sheet["A2"].value, 1)
+        self.assertEqual(sheet["B2"].value.date(), self.DAY1.date())
+        self.assertEqual(sheet["C2"].value, "NAS")
+        self.assertEqual(sheet["D2"].value.strftime("%H:%M"), "07:00")
+        self.assertIsNone(sheet["E2"].value)
+        self.assertEqual(sheet["E3"].value.strftime("%H:%M"), "18:45", "строка PC-1")
+        self.assertIsNone(sheet["D4"].value, "у SRV переходов не было")
+        self.assertEqual(sheet.freeze_panes, "A2")
+
+
 class LoggingTest(unittest.TestCase):
     def test_log_file_next_to_database(self) -> None:
         from netmon.__main__ import _log_file
@@ -676,7 +789,7 @@ class AppBuildTest(unittest.TestCase):
         config = Config()
         config.telegram.token = "123456:TESTTOKEN"
         app = create_app(config, make_storage(self))
-        self.assertEqual(len(app.handlers[0]), 15)
+        self.assertEqual(len(app.handlers[0]), 16)
 
     def test_help_mentions_existing_commands(self) -> None:
         import re

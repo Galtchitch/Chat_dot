@@ -144,6 +144,10 @@ class Monitor:
                 checked_at=now,
             )
 
+            if kind in ("up", "down"):
+                # История для отчётов: только реальные переходы состояния.
+                self.storage.add_event(now, stored.name, kind, result.detail)
+
             log.debug(
                 "%s: ok=%s неудач=%s задержка=%s %s",
                 stored.name,

@@ -12,6 +12,9 @@ from .models import Host
 
 MAX_OUTBOX = 500
 
+#: Сколько дней хранить историю переходов «включился/выключился».
+EVENT_RETENTION_DAYS = 400
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS hosts (
     name                 TEXT PRIMARY KEY,
@@ -45,6 +48,16 @@ CREATE TABLE IF NOT EXISTS outbox (
     kind      TEXT NOT NULL,
     detail    TEXT NOT NULL DEFAULT ''
 );
+
+CREATE TABLE IF NOT EXISTS events (
+    id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    at        REAL NOT NULL,
+    host_name TEXT NOT NULL,
+    kind      TEXT NOT NULL,
+    detail    TEXT NOT NULL DEFAULT ''
+);
+
+CREATE INDEX IF NOT EXISTS idx_events_at ON events(at);
 """
 
 
@@ -286,6 +299,57 @@ class Storage:
         return [(row["chat_id"], bool(row["notify"])) for row in rows]
 
     # ------------------------------------------------- отложенные события
+
+    def add_event(self, at: float, host_name: str, kind: str, detail: str = "") -> None:
+        """Записать переход состояния в историю (для отчётов)."""
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO events (at, host_name, kind, detail) VALUES (?, ?, ?, ?)",
+                (at, host_name, kind, detail or ""),
+            )
+            self._conn.execute(
+                "DELETE FROM events WHERE at < ?",
+                (at - EVENT_RETENTION_DAYS * 86400,),
+            )
+            self._conn.commit()
+
+    def list_events(
+        self, since: float, until: float | None = None
+    ) -> list[tuple[float, str, str]]:
+        """Переходы за период: ``(время, узел, вид)``, по возрастанию времени."""
+        sql = "SELECT at, host_name, kind FROM events WHERE at >= ?"
+        params: list[float] = [since]
+        if until is not None:
+            sql += " AND at < ?"
+            params.append(until)
+        sql += " ORDER BY at"
+        with self._lock:
+            rows = self._conn.execute(sql, params).fetchall()
+        return [(row["at"], row["host_name"], row["kind"]) for row in rows]
+
+    def count_events(self) -> int:
+        with self._lock:
+            return int(self._conn.execute("SELECT COUNT(*) FROM events").fetchone()[0])
+
+    def backfill_events(self) -> int:
+        """Один раз заполнить историю по последнему известному переходу.
+
+        Нужно после обновления: раньше переходы не сохранялись, но у каждого
+        узла есть ``changed_at`` — время последнего включения или выключения.
+        """
+        if self.count_events():
+            return 0
+        added = 0
+        for host in self.list_hosts():
+            if host.changed_at and host.ok is not None:
+                self.add_event(
+                    host.changed_at,
+                    host.name,
+                    "up" if host.ok else "down",
+                    "состояние на момент обновления",
+                )
+                added += 1
+        return added
 
     def add_outbox(self, at: float, host_name: str, kind: str, detail: str = "") -> None:
         """Сохранить событие, пришедшее вне окна уведомлений."""

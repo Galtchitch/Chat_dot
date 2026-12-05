@@ -173,6 +173,47 @@ def _run_certs(config, args) -> int:
     return 0
 
 
+def _date_arg(value: str):
+    from datetime import date
+
+    try:
+        return date.fromisoformat(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            f"ожидается дата ГГГГ-ММ-ДД, получено {value!r}"
+        ) from exc
+
+
+def _run_report(config, args) -> int:
+    from datetime import timedelta
+
+    from .report import file_name, period_label, report_rows, write_xlsx
+    from .schedule import Clock
+    from .storage import Storage
+
+    clock = Clock(config.notify.window, config.notify.timezone)
+    end = args.to or clock.moment().date()
+    start = args.start or (end - timedelta(days=max(1, args.days) - 1))
+    if start > end:
+        print("Дата начала позже даты окончания.", file=sys.stderr)
+        return 2
+
+    storage = Storage(config.database)
+    try:
+        rows = report_rows(storage, start, end, clock.timezone)
+    finally:
+        storage.close()
+
+    path = Path(args.output) if args.output else Path(file_name(start, end))
+    write_xlsx(rows, path)
+    transitions = sum(1 for row in rows if row[3] or row[4])
+    print(
+        f"Отчёт: {path} ({period_label(start, end)}, строк: {len(rows)}, "
+        f"переходов: {transitions})"
+    )
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="netmon",
@@ -197,6 +238,22 @@ def build_parser() -> argparse.ArgumentParser:
     )
     certs_parser.add_argument(
         "-o", "--output", default=None, help="куда записать (по умолчанию certs/ca-bundle.pem)"
+    )
+
+    report_parser = subparsers.add_parser(
+        "report", help="отчёт Excel: включения и выключения узлов по дням"
+    )
+    report_parser.add_argument(
+        "--days", type=int, default=1, help="сколько последних дней включить (по умолчанию 1)"
+    )
+    report_parser.add_argument(
+        "--from", dest="start", type=_date_arg, default=None, help="начало периода, ГГГГ-ММ-ДД"
+    )
+    report_parser.add_argument(
+        "--to", dest="to", type=_date_arg, default=None, help="конец периода, ГГГГ-ММ-ДД"
+    )
+    report_parser.add_argument(
+        "-o", "--output", default=None, help="файл .xlsx (по умолчанию netmon-ДАТА.xlsx)"
     )
 
     return parser
@@ -233,6 +290,8 @@ def main(argv: list[str] | None = None) -> int:
         return asyncio.run(_run_scan(config, args))
     if args.command == "certs":
         return _run_certs(config, args)
+    if args.command == "report":
+        return _run_report(config, args)
 
     if not config.telegram.token:
         print(

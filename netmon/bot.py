@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import datetime as dt
 import html
+import io
 import ipaddress
 import logging
 import os
@@ -25,6 +27,7 @@ from .config import Config, NetworkConfig
 from .models import KINDS, Host
 from .monitor import Monitor
 from .notify import Notifier, format_event
+from .report import file_name, has_activity, period_label, report_rows, write_xlsx
 from .scan import live_hosts, pick_name, resolve_targets
 from .schedule import Clock
 from .storage import Storage
@@ -43,6 +46,7 @@ COMMANDS = [
     BotCommand("disable", "Отключить проверки: /disable имя"),
     BotCommand("mute", "Отключить оповещения"),
     BotCommand("unmute", "Включить оповещения"),
+    BotCommand("report", "Отчёт Excel: включения и выключения по дням"),
     BotCommand("id", "Показать ID чата и пользователя"),
     BotCommand("settings", "Действующие настройки и файл конфигурации"),
     BotCommand("help", "Справка"),
@@ -60,6 +64,7 @@ HELP_TEXT = (
     "/remove имя — удалить узел\n"
     "/disable имя, /enable имя — пауза и возобновление проверок\n"
     "/mute, /unmute — отключить и включить оповещения\n"
+    "/report [дней] — отчёт Excel: первое включение и последнее выключение по дням\n"
     "/id — ID чата и пользователя\n"
     "/settings — какие настройки загружены и из какого файла\n\n"
     "Примеры:\n"
@@ -229,6 +234,52 @@ async def cmd_settings(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     storage: Storage = context.application.bot_data["storage"]
     clock: Clock = context.application.bot_data["clock"]
     await update.message.reply_text(_settings_text(config, clock, storage))
+
+
+async def cmd_report(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Отчёт в Excel: первое включение и последнее выключение по дням."""
+    storage: Storage = context.application.bot_data["storage"]
+    clock: Clock = context.application.bot_data["clock"]
+
+    days = 1
+    if context.args:
+        try:
+            days = int(context.args[0])
+        except ValueError:
+            await update.message.reply_text(
+                "Формат: /report [дней]\nНапример: /report 7 — за последние 7 дней."
+            )
+            return
+    days = max(1, min(days, 366))
+
+    end = clock.moment().date()
+    start = end - dt.timedelta(days=days - 1)
+    rows = report_rows(storage, start, end, clock.timezone)
+    if not has_activity(rows):
+        await update.message.reply_text(
+            f"За {period_label(start, end)} включений и выключений не зафиксировано.\n"
+            "История ведётся с момента запуска этой версии."
+        )
+        return
+
+    buffer = io.BytesIO()
+    try:
+        write_xlsx(rows, buffer)
+    except ImportError:
+        await update.message.reply_text(
+            "Для отчётов нужен пакет openpyxl:\n<code>pip install openpyxl</code>"
+        )
+        return
+    buffer.seek(0)
+    transitions = sum(1 for row in rows if row[3] or row[4])
+    await update.message.reply_document(
+        document=buffer,
+        filename=file_name(start, end),
+        caption=(
+            f"Отчёт {period_label(start, end)}: строк {len(rows)}, "
+            f"переходов {transitions}"
+        ),
+    )
 
 
 async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -649,6 +700,7 @@ def create_app(config: Config, storage: Storage) -> Application:
     app.add_handler(CommandHandler("help", cmd_help))
     app.add_handler(CommandHandler("id", cmd_id))
     app.add_handler(CommandHandler("settings", cmd_settings))
+    app.add_handler(CommandHandler("report", cmd_report))
     app.add_handler(CommandHandler(["status", "list", "hosts"], cmd_status))
     app.add_handler(CommandHandler("down", cmd_down))
     app.add_handler(CommandHandler(["check", "test"], cmd_check))
@@ -669,6 +721,9 @@ def run(config: Config) -> None:
     added = storage.seed(config.seed_hosts)
     if added:
         log.info("Из конфигурации добавлено узлов: %s", added)
+    backfilled = storage.backfill_events()
+    if backfilled:
+        log.info("История включений/выключений заполнена по текущему состоянию: %s", backfilled)
     app = create_app(config, storage)
     log.info(
         "Бот запущен (pid %s), база: %s", os.getpid(), storage.path
