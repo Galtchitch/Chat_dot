@@ -37,6 +37,7 @@ log = logging.getLogger("netmon.bot")
 COMMANDS = [
     BotCommand("status", "Состояние узлов по сетям"),
     BotCommand("down", "Только недоступные узлы"),
+    BotCommand("report", "Отчёт Excel: включения и выключения по дням"),
     BotCommand("check", "Проверить сейчас: /check [имя|адрес]"),
     BotCommand("scan", "Найти узлы в подсети: /scan [сеть|CIDR]"),
     BotCommand("scan_add", "Найти и добавить узлы: /scan_add [сеть|CIDR]"),
@@ -46,7 +47,6 @@ COMMANDS = [
     BotCommand("disable", "Отключить проверки: /disable имя"),
     BotCommand("mute", "Отключить оповещения"),
     BotCommand("unmute", "Включить оповещения"),
-    BotCommand("report", "Отчёт Excel: включения и выключения по дням"),
     BotCommand("id", "Показать ID чата и пользователя"),
     BotCommand("settings", "Действующие настройки и файл конфигурации"),
     BotCommand("help", "Справка"),

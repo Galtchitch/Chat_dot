@@ -813,6 +813,12 @@ class AppBuildTest(unittest.TestCase):
         app = create_app(config, make_storage(self))
         self.assertEqual(len(app.handlers[0]), 16)
 
+        names = [command.command for command in COMMANDS]
+        self.assertIn("report", names)
+        self.assertLessEqual(
+            names.index("report"), 2, "команда должна быть видна в меню без прокрутки"
+        )
+
     def test_help_mentions_existing_commands(self) -> None:
         import re
 
