@@ -543,12 +543,26 @@ class ReportTest(unittest.TestCase):
             ("SRV", "10.0.0.3", ""),
         ):
             storage.add_host(Host(name=name, address=address, network=network))
+        self._state(storage, "PC-1", True)
+        self._state(storage, "SRV", False)
         storage.add_event(self.DAY1.replace(hour=8, minute=5).timestamp(), "PC-1", "up")
         storage.add_event(self.DAY1.replace(hour=9, minute=30).timestamp(), "PC-1", "down")
         storage.add_event(self.DAY1.replace(hour=10, minute=0).timestamp(), "PC-1", "up")
         storage.add_event(self.DAY1.replace(hour=18, minute=45).timestamp(), "PC-1", "down")
         storage.add_event(self.DAY1.replace(hour=7, minute=0).timestamp(), "NAS", "up")
         storage.add_event(self.DAY2.replace(hour=1, minute=15).timestamp(), "PC-1", "up")
+
+    @staticmethod
+    def _state(storage: Storage, name: str, ok: bool) -> None:
+        storage.update_state(
+            name,
+            ok=ok,
+            consecutive_failures=0 if ok else 2,
+            latency=1.5 if ok else None,
+            detail="" if ok else "нет ответа",
+            changed_at=datetime(2026, 3, 10, 7, 0).timestamp(),
+            last_notified=None,
+        )
 
     def _networks(self):
         return [NetworkConfig("Сеть 10", "10.0.0.0/24")]
@@ -590,6 +604,18 @@ class ReportTest(unittest.TestCase):
         self.assertEqual(by_name["SRV"].network, "Сеть 10", "сеть найдена по адресу")
         self.assertEqual(by_name["SRV"].address, "10.0.0.3")
 
+    def test_current_status(self) -> None:
+        from netmon.report import report_rows
+
+        storage = make_storage(self)
+        self._fill(storage)
+        rows = report_rows(storage, self.DAY1.date(), self.DAY1.date(), networks=self._networks())
+
+        by_name = {row.name: row for row in rows}
+        self.assertEqual(by_name["PC-1"].status, "в сети")
+        self.assertEqual(by_name["SRV"].status, "недоступен")
+        self.assertEqual(by_name["NAS"].status, "нет данных", "узел ещё ни разу не проверялся")
+
     def test_empty_period(self) -> None:
         from netmon.report import report_rows
 
@@ -611,27 +637,35 @@ class ReportTest(unittest.TestCase):
     def test_write_xlsx(self) -> None:
         from openpyxl import load_workbook
 
-        from netmon.report import COLUMNS, report_rows, write_xlsx
+        from netmon.report import COLUMNS, TITLE, report_rows, write_xlsx
 
         storage = make_storage(self)
         self._fill(storage)
-        rows = report_rows(storage, self.DAY1.date(), self.DAY2.date())
+        rows = report_rows(storage, self.DAY1.date(), self.DAY2.date(), networks=self._networks())
         path = Path(self.tmp.name) / "report.xlsx"
-        write_xlsx(rows, path)
+        generated = datetime(2026, 3, 11, 9, 30, 15)
+        write_xlsx(rows, path, period="10.03.2026–11.03.2026", generated_at=generated)
 
         sheet = load_workbook(path).active
-        self.assertEqual([cell.value for cell in sheet[1]], list(COLUMNS))
-        self.assertEqual(sheet.max_row, 1 + len(rows))
-        self.assertEqual(sheet["A2"].value, 1)
-        self.assertEqual(sheet["B2"].value.date(), self.DAY1.date())
-        self.assertEqual(sheet["C2"].value, "Сеть 10")
-        self.assertEqual(sheet["D2"].value, "NAS")
-        self.assertEqual(sheet["E2"].value, "10.0.0.2")
-        self.assertEqual(sheet["F2"].value.strftime("%H:%M"), "07:00")
-        self.assertIsNone(sheet["G2"].value)
-        self.assertEqual(sheet["G3"].value.strftime("%H:%M"), "18:45", "строка PC-1")
-        self.assertIsNone(sheet["F4"].value, "у SRV переходов не было")
-        self.assertEqual(sheet.freeze_panes, "A2")
+        self.assertEqual(sheet["A1"].value, TITLE)
+        self.assertIn("Сформирован: 11.03.2026 09:30:15", sheet["A2"].value)
+        self.assertIn("Период: 10.03.2026–11.03.2026", sheet["A2"].value)
+
+        header = [sheet.cell(4, column).value for column in range(1, len(COLUMNS) + 1)]
+        self.assertEqual(header, list(COLUMNS))
+        self.assertEqual(sheet.max_row, 4 + len(rows))
+        self.assertEqual(sheet["A5"].value, 1)
+        self.assertEqual(sheet["B5"].value.date(), self.DAY1.date())
+        self.assertEqual(sheet["C5"].value, "Сеть 10")
+        self.assertEqual(sheet["D5"].value, "NAS")
+        self.assertEqual(sheet["E5"].value, "10.0.0.2")
+        self.assertEqual(sheet["F5"].value, "нет данных")
+        self.assertEqual(sheet["G5"].value.strftime("%H:%M"), "07:00")
+        self.assertIsNone(sheet["H5"].value)
+        self.assertEqual(sheet["F6"].value, "в сети", "строка PC-1")
+        self.assertEqual(sheet["H6"].value.strftime("%H:%M"), "18:45")
+        self.assertIsNone(sheet["G7"].value, "у SRV переходов не было")
+        self.assertEqual(sheet.freeze_panes, "A5")
 
 
 class LoggingTest(unittest.TestCase):

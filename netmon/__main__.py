@@ -205,7 +205,7 @@ def _run_report(config, args) -> int:
         storage.close()
 
     path = Path(args.output) if args.output else Path(file_name(start, end))
-    write_xlsx(rows, path)
+    write_xlsx(rows, path, period=period_label(start, end), generated_at=clock.moment())
     transitions = sum(1 for row in rows if row.first_up or row.last_down)
     print(
         f"Отчёт: {path} ({period_label(start, end)}, строк: {len(rows)}, "

@@ -9,15 +9,22 @@ from typing import Any, BinaryIO, List, NamedTuple, Optional, Sequence
 
 from .storage import Storage
 
+TITLE = "Отчёт по включениям и выключениям узлов"
+
 COLUMNS = (
     "№",
     "Дата",
     "Сеть",
     "Имя компьютера",
     "IP",
+    "Текущий статус",
     "Первое включение",
     "Последнее выключение",
 )
+
+STATUS_ONLINE = "в сети"
+STATUS_DOWN = "недоступен"
+STATUS_UNKNOWN = "нет данных"
 
 
 class Row(NamedTuple):
@@ -28,8 +35,18 @@ class Row(NamedTuple):
     network: str
     name: str
     address: str
+    status: str
     first_up: Optional[dt.datetime]
     last_down: Optional[dt.datetime]
+
+
+def status_label(ok: Optional[bool]) -> str:
+    """Текущее состояние узла человеческим языком."""
+    if ok is True:
+        return STATUS_ONLINE
+    if ok is False:
+        return STATUS_DOWN
+    return STATUS_UNKNOWN
 
 
 def network_name(address: str, networks: Sequence[Any] | None = None) -> str:
@@ -98,6 +115,7 @@ def report_rows(
                     network=network,
                     name=name,
                     address=address,
+                    status=status_label(host.ok) if host else "",
                     first_up=first_up.get((day, name)),
                     last_down=last_down.get((day, name)),
                 )
@@ -123,7 +141,12 @@ def file_name(start: dt.date, end: dt.date) -> str:
     return f"netmon-{start:%Y-%m-%d}_{end:%Y-%m-%d}.xlsx"
 
 
-def write_xlsx(rows: List[Row], target: str | Path | BinaryIO) -> Any:
+def write_xlsx(
+    rows: List[Row],
+    target: str | Path | BinaryIO,
+    period: str = "",
+    generated_at: dt.datetime | None = None,
+) -> Any:
     """Записать отчёт в .xlsx. ``target`` — путь или файловый объект."""
     from openpyxl import Workbook
     from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
@@ -137,9 +160,32 @@ def write_xlsx(rows: List[Row], target: str | Path | BinaryIO) -> Any:
     header_fill = PatternFill("solid", fgColor="305496")
     thin = Side(style="thin", color="BFBFBF")
     border = Border(left=thin, right=thin, top=thin, bottom=thin)
+    status_fills = {
+        STATUS_ONLINE: PatternFill("solid", fgColor="C6EFCE"),
+        STATUS_DOWN: PatternFill("solid", fgColor="FFC7CE"),
+        STATUS_UNKNOWN: PatternFill("solid", fgColor="EDEDED"),
+    }
 
+    # Шапка отчёта: что это и когда сформировано.
+    generated = generated_at or dt.datetime.now()
+    sheet.append([TITLE])
+    sheet.merge_cells(start_row=1, start_column=1, end_row=1, end_column=len(COLUMNS))
+    sheet.cell(1, 1).font = Font(bold=True, size=14)
+    sheet.cell(1, 1).alignment = Alignment(horizontal="left", vertical="center")
+
+    subtitle = f"Сформирован: {generated:%d.%m.%Y %H:%M:%S}"
+    if period:
+        subtitle = f"Период: {period}. " + subtitle
+    sheet.append([subtitle])
+    sheet.merge_cells(start_row=2, start_column=1, end_row=2, end_column=len(COLUMNS))
+    sheet.cell(2, 1).font = Font(italic=True, color="666666")
+    sheet.cell(2, 1).alignment = Alignment(horizontal="left", vertical="center")
+
+    sheet.append([])  # пустая строка между шапкой и таблицей
     sheet.append(list(COLUMNS))
-    for cell in sheet[1]:
+    header_row = sheet.max_row
+
+    for cell in sheet[header_row]:
         cell.font = header_font
         cell.fill = header_fill
         cell.alignment = Alignment(horizontal="center", vertical="center")
@@ -153,24 +199,30 @@ def write_xlsx(rows: List[Row], target: str | Path | BinaryIO) -> Any:
                 row.network or None,
                 row.name,
                 row.address or None,
+                row.status or None,
                 row.first_up.time() if row.first_up else None,
                 row.last_down.time() if row.last_down else None,
             ]
         )
         row_index = sheet.max_row
         sheet.cell(row_index, 2).number_format = "DD.MM.YYYY"
-        sheet.cell(row_index, 6).number_format = "HH:MM:SS"
         sheet.cell(row_index, 7).number_format = "HH:MM:SS"
+        sheet.cell(row_index, 8).number_format = "HH:MM:SS"
         for column in range(1, len(COLUMNS) + 1):
             cell = sheet.cell(row_index, column)
             cell.border = border
             if column == 1:
                 cell.alignment = Alignment(horizontal="center")
+        status_cell = sheet.cell(row_index, 6)
+        if row.status in status_fills:
+            status_cell.fill = status_fills[row.status]
 
-    for index, width in enumerate((6, 12, 18, 26, 16, 20, 22), 1):
+    for index, width in enumerate((6, 12, 18, 26, 16, 16, 20, 22), 1):
         sheet.column_dimensions[get_column_letter(index)].width = width
-    sheet.freeze_panes = "A2"
-    sheet.auto_filter.ref = f"A1:{get_column_letter(len(COLUMNS))}{max(1, sheet.max_row)}"
+    sheet.freeze_panes = f"A{header_row + 1}"
+    sheet.auto_filter.ref = (
+        f"A{header_row}:{get_column_letter(len(COLUMNS))}{max(header_row, sheet.max_row)}"
+    )
 
     workbook.save(target)
     return target

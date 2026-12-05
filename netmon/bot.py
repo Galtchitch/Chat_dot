@@ -264,8 +264,9 @@ async def cmd_report(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         return
 
     buffer = io.BytesIO()
+    now = clock.moment()
     try:
-        write_xlsx(rows, buffer)
+        write_xlsx(rows, buffer, period=period_label(start, end), generated_at=now)
     except ImportError:
         await update.message.reply_text(
             "Для отчётов нужен пакет openpyxl:\n<code>pip install openpyxl</code>"
@@ -278,7 +279,7 @@ async def cmd_report(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         filename=file_name(start, end),
         caption=(
             f"Отчёт {period_label(start, end)}: строк {len(rows)}, "
-            f"переходов {transitions}"
+            f"переходов {transitions}\nСформирован {now:%d.%m.%Y %H:%M}"
         ),
     )
 
