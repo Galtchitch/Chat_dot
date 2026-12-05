@@ -932,6 +932,16 @@ class CertsTest(unittest.TestCase):
 
 
 class AppBuildTest(unittest.TestCase):
+    def setUp(self) -> None:
+        # PTB 22 создаёт asyncio.Queue при сборке Application; на Python 3.9
+        # ему нужен текущий цикл событий, который могли закрыть другие тесты.
+        import asyncio
+
+        try:
+            asyncio.get_event_loop()
+        except RuntimeError:
+            asyncio.set_event_loop(asyncio.new_event_loop())
+
     def test_commands_and_handlers(self) -> None:
         from netmon.bot import COMMANDS, create_app
 
@@ -958,6 +968,119 @@ class AppBuildTest(unittest.TestCase):
         mentioned = set(re.findall(r"(?<!<)/([a-z0-9_]+)", HELP_TEXT))
         unknown = mentioned - known
         self.assertEqual(unknown, set(), f"в справке упомянуты неизвестные команды: {unknown}")
+
+
+# ------------------------------------------------------- добавление узла
+
+class AddFlowTest(unittest.IsolatedAsyncioTestCase):
+    """/add сначала спрашивает категорию, а узел появляется после выбора."""
+
+    def _context(self, storage: Storage, args: list[str]):
+        from types import SimpleNamespace
+
+        config = Config()
+        config.telegram.admin_ids = ()
+        context = SimpleNamespace(
+            application=SimpleNamespace(
+                bot_data={"config": config, "storage": storage}
+            ),
+            args=args,
+            user_data={},
+        )
+        return context
+
+    @staticmethod
+    def _update(message):
+        from types import SimpleNamespace
+
+        return SimpleNamespace(
+            message=message,
+            effective_user=SimpleNamespace(id=1),
+            effective_chat=SimpleNamespace(id=1),
+        )
+
+    async def test_site_choice_uses_http(self) -> None:
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        from netmon.bot import cmd_add, on_add_group
+
+        storage = make_storage(self)
+        context = self._context(storage, ["example.com", "https://example.com"])
+        message = SimpleNamespace(reply_text=AsyncMock())
+
+        await cmd_add(self._update(message), context)
+
+        self.assertEqual(storage.list_hosts(), [], "узел не должен добавляться до выбора")
+        self.assertIn("К какой группе", message.reply_text.await_args.args[0])
+        keyboard = message.reply_text.await_args.kwargs["reply_markup"]
+        self.assertEqual(
+            [button.callback_data for button in keyboard.inline_keyboard[0]],
+            ["add_group:pc", "add_group:site"],
+        )
+
+        query = SimpleNamespace(
+            data="add_group:site",
+            answer=AsyncMock(),
+            edit_message_text=AsyncMock(),
+        )
+        callback = SimpleNamespace(
+            callback_query=query, effective_user=SimpleNamespace(id=1)
+        )
+        await on_add_group(callback, context)
+
+        host = storage.get_host("example.com")
+        self.assertIsNotNone(host)
+        self.assertEqual(host.group, "site")
+        self.assertEqual(host.kind, "http", "для сайта без явного типа — HTTP")
+        self.assertIn("Сайт", query.edit_message_text.await_args.args[0])
+
+    async def test_pc_choice_keeps_icmp(self) -> None:
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        from netmon.bot import cmd_add, on_add_group
+
+        storage = make_storage(self)
+        context = self._context(storage, ["pc1", "10.0.0.1"])
+        message = SimpleNamespace(reply_text=AsyncMock())
+        await cmd_add(self._update(message), context)
+
+        query = SimpleNamespace(
+            data="add_group:pc",
+            answer=AsyncMock(),
+            edit_message_text=AsyncMock(),
+        )
+        callback = SimpleNamespace(
+            callback_query=query, effective_user=SimpleNamespace(id=1)
+        )
+        await on_add_group(callback, context)
+
+        host = storage.get_host("pc1")
+        self.assertIsNotNone(host)
+        self.assertEqual(host.group, "pc")
+        self.assertEqual(host.kind, "icmp")
+
+    async def test_stale_choice_does_nothing(self) -> None:
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        from netmon.bot import on_add_group
+
+        storage = make_storage(self)
+        context = self._context(storage, [])
+        query = SimpleNamespace(
+            data="add_group:pc",
+            answer=AsyncMock(),
+            edit_message_text=AsyncMock(),
+        )
+        callback = SimpleNamespace(
+            callback_query=query, effective_user=SimpleNamespace(id=1)
+        )
+        await on_add_group(callback, context)
+
+        self.assertEqual(storage.list_hosts(), [])
+        self.assertIn("устарела", query.edit_message_text.await_args.args[0])
 
 
 # ------------------------------------------------------------- группировка
