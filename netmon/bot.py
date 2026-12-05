@@ -238,6 +238,7 @@ async def cmd_settings(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
 async def cmd_report(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Отчёт в Excel: первое включение и последнее выключение по дням."""
+    config: Config = context.application.bot_data["config"]
     storage: Storage = context.application.bot_data["storage"]
     clock: Clock = context.application.bot_data["clock"]
 
@@ -254,7 +255,7 @@ async def cmd_report(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 
     end = clock.moment().date()
     start = end - dt.timedelta(days=days - 1)
-    rows = report_rows(storage, start, end, clock.timezone)
+    rows = report_rows(storage, start, end, clock.timezone, config.networks)
     if not has_activity(rows):
         await update.message.reply_text(
             f"За {period_label(start, end)} включений и выключений не зафиксировано.\n"
@@ -271,7 +272,7 @@ async def cmd_report(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         )
         return
     buffer.seek(0)
-    transitions = sum(1 for row in rows if row[3] or row[4])
+    transitions = sum(1 for row in rows if row.first_up or row.last_down)
     await update.message.reply_document(
         document=buffer,
         filename=file_name(start, end),

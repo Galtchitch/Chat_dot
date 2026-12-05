@@ -200,13 +200,13 @@ def _run_report(config, args) -> int:
 
     storage = Storage(config.database)
     try:
-        rows = report_rows(storage, start, end, clock.timezone)
+        rows = report_rows(storage, start, end, clock.timezone, config.networks)
     finally:
         storage.close()
 
     path = Path(args.output) if args.output else Path(file_name(start, end))
     write_xlsx(rows, path)
-    transitions = sum(1 for row in rows if row[3] or row[4])
+    transitions = sum(1 for row in rows if row.first_up or row.last_down)
     print(
         f"Отчёт: {path} ({period_label(start, end)}, строк: {len(rows)}, "
         f"переходов: {transitions})"

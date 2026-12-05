@@ -537,8 +537,12 @@ class ReportTest(unittest.TestCase):
     DAY2 = datetime(2026, 3, 11)
 
     def _fill(self, storage: Storage) -> None:
-        for name, address in (("PC-1", "10.0.0.1"), ("NAS", "10.0.0.2"), ("SRV", "10.0.0.3")):
-            storage.add_host(Host(name=name, address=address))
+        for name, address, network in (
+            ("PC-1", "10.0.0.1", "Сеть 10"),
+            ("NAS", "10.0.0.2", "Сеть 10"),
+            ("SRV", "10.0.0.3", ""),
+        ):
+            storage.add_host(Host(name=name, address=address, network=network))
         storage.add_event(self.DAY1.replace(hour=8, minute=5).timestamp(), "PC-1", "up")
         storage.add_event(self.DAY1.replace(hour=9, minute=30).timestamp(), "PC-1", "down")
         storage.add_event(self.DAY1.replace(hour=10, minute=0).timestamp(), "PC-1", "up")
@@ -546,29 +550,45 @@ class ReportTest(unittest.TestCase):
         storage.add_event(self.DAY1.replace(hour=7, minute=0).timestamp(), "NAS", "up")
         storage.add_event(self.DAY2.replace(hour=1, minute=15).timestamp(), "PC-1", "up")
 
+    def _networks(self):
+        return [NetworkConfig("Сеть 10", "10.0.0.0/24")]
+
     def test_first_up_and_last_down(self) -> None:
         from netmon.report import report_rows
 
         storage = make_storage(self)
         self._fill(storage)
-        rows = report_rows(storage, self.DAY1.date(), self.DAY2.date())
+        rows = report_rows(storage, self.DAY1.date(), self.DAY2.date(), networks=self._networks())
 
         # Все узлы на каждый день: 3 узла × 2 дня.
-        self.assertEqual([row[0] for row in rows], [1, 2, 3, 4, 5, 6])
+        self.assertEqual([row.number for row in rows], [1, 2, 3, 4, 5, 6])
         self.assertEqual(
-            [row[2] for row in rows], ["NAS", "PC-1", "SRV", "NAS", "PC-1", "SRV"]
+            [row.name for row in rows], ["NAS", "PC-1", "SRV", "NAS", "PC-1", "SRV"]
         )
         nas, pc_day1, srv_day1, nas2, pc_day2, _srv2 = rows
-        self.assertEqual(nas[3].strftime("%H:%M"), "07:00")
-        self.assertIsNone(nas[4])
-        self.assertEqual(pc_day1[3].strftime("%H:%M"), "08:05", "первое включение за день")
-        self.assertEqual(pc_day1[4].strftime("%H:%M"), "18:45", "последнее выключение за день")
-        self.assertIsNone(srv_day1[3], "переходов не было — ячейка пустая")
-        self.assertIsNone(srv_day1[4])
-        self.assertEqual(pc_day2[3].strftime("%H:%M"), "01:15")
-        self.assertIsNone(pc_day2[4])
-        self.assertIsNone(nas2[3], "включён ещё с предыдущего дня")
-        self.assertIsNone(nas2[4])
+        self.assertEqual(nas.first_up.strftime("%H:%M"), "07:00")
+        self.assertIsNone(nas.last_down)
+        self.assertEqual(pc_day1.first_up.strftime("%H:%M"), "08:05", "первое включение за день")
+        self.assertEqual(pc_day1.last_down.strftime("%H:%M"), "18:45", "последнее выключение за день")
+        self.assertIsNone(srv_day1.first_up, "переходов не было — ячейка пустая")
+        self.assertIsNone(srv_day1.last_down)
+        self.assertEqual(pc_day2.first_up.strftime("%H:%M"), "01:15")
+        self.assertIsNone(pc_day2.last_down)
+        self.assertIsNone(nas2.first_up, "включён ещё с предыдущего дня")
+        self.assertIsNone(nas2.last_down)
+
+    def test_network_and_address(self) -> None:
+        from netmon.report import report_rows
+
+        storage = make_storage(self)
+        self._fill(storage)
+        rows = report_rows(storage, self.DAY1.date(), self.DAY1.date(), networks=self._networks())
+
+        by_name = {row.name: row for row in rows}
+        self.assertEqual(by_name["PC-1"].network, "Сеть 10")
+        self.assertEqual(by_name["PC-1"].address, "10.0.0.1")
+        self.assertEqual(by_name["SRV"].network, "Сеть 10", "сеть найдена по адресу")
+        self.assertEqual(by_name["SRV"].address, "10.0.0.3")
 
     def test_empty_period(self) -> None:
         from netmon.report import report_rows
@@ -604,11 +624,13 @@ class ReportTest(unittest.TestCase):
         self.assertEqual(sheet.max_row, 1 + len(rows))
         self.assertEqual(sheet["A2"].value, 1)
         self.assertEqual(sheet["B2"].value.date(), self.DAY1.date())
-        self.assertEqual(sheet["C2"].value, "NAS")
-        self.assertEqual(sheet["D2"].value.strftime("%H:%M"), "07:00")
-        self.assertIsNone(sheet["E2"].value)
-        self.assertEqual(sheet["E3"].value.strftime("%H:%M"), "18:45", "строка PC-1")
-        self.assertIsNone(sheet["D4"].value, "у SRV переходов не было")
+        self.assertEqual(sheet["C2"].value, "Сеть 10")
+        self.assertEqual(sheet["D2"].value, "NAS")
+        self.assertEqual(sheet["E2"].value, "10.0.0.2")
+        self.assertEqual(sheet["F2"].value.strftime("%H:%M"), "07:00")
+        self.assertIsNone(sheet["G2"].value)
+        self.assertEqual(sheet["G3"].value.strftime("%H:%M"), "18:45", "строка PC-1")
+        self.assertIsNone(sheet["F4"].value, "у SRV переходов не было")
         self.assertEqual(sheet.freeze_panes, "A2")
 
 

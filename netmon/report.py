@@ -3,15 +3,50 @@
 from __future__ import annotations
 
 import datetime as dt
+import ipaddress
 from pathlib import Path
-from typing import Any, BinaryIO, List, Optional, Tuple
+from typing import Any, BinaryIO, List, NamedTuple, Optional, Sequence
 
 from .storage import Storage
 
-COLUMNS = ("№", "Дата", "Имя компьютера", "Первое включение", "Последнее выключение")
+COLUMNS = (
+    "№",
+    "Дата",
+    "Сеть",
+    "Имя компьютера",
+    "IP",
+    "Первое включение",
+    "Последнее выключение",
+)
 
-#: Строка отчёта: номер, дата, узел, первое включение, последнее выключение.
-Row = Tuple[int, dt.date, str, Optional[dt.datetime], Optional[dt.datetime]]
+
+class Row(NamedTuple):
+    """Строка отчёта: день и узел."""
+
+    number: int
+    date: dt.date
+    network: str
+    name: str
+    address: str
+    first_up: Optional[dt.datetime]
+    last_down: Optional[dt.datetime]
+
+
+def network_name(address: str, networks: Sequence[Any] | None = None) -> str:
+    """Название сети для адреса: по списку сетей из конфигурации."""
+    if not networks:
+        return ""
+    try:
+        ip = ipaddress.ip_address(address)
+    except ValueError:
+        return ""
+    for network in networks:
+        try:
+            if ip in ipaddress.ip_network(network.cidr, strict=False):
+                return network.name
+        except ValueError:
+            continue
+    return ""
 
 
 def report_rows(
@@ -19,6 +54,7 @@ def report_rows(
     start: dt.date,
     end: dt.date,
     tz: dt.tzinfo | None = None,
+    networks: Sequence[Any] | None = None,
 ) -> List[Row]:
     """Собрать строки отчёта за период ``start``…``end`` включительно.
 
@@ -37,7 +73,8 @@ def report_rows(
     first_up: dict[tuple[dt.date, str], dt.datetime] = {}
     last_down: dict[tuple[dt.date, str], dt.datetime] = {}
 
-    names = {host.name for host in storage.list_hosts()}
+    hosts = {host.name: host for host in storage.list_hosts()}
+    names = set(hosts)
     for at, name, kind in storage.list_events(since, until):
         names.add(name)
         moment = dt.datetime.fromtimestamp(at, tz)
@@ -51,13 +88,18 @@ def report_rows(
     day = start
     while day <= end:
         for name in sorted(names):
+            host = hosts.get(name)
+            address = host.address if host else ""
+            network = (host.network if host else "") or network_name(address, networks)
             rows.append(
-                (
-                    len(rows) + 1,
-                    day,
-                    name,
-                    first_up.get((day, name)),
-                    last_down.get((day, name)),
+                Row(
+                    number=len(rows) + 1,
+                    date=day,
+                    network=network,
+                    name=name,
+                    address=address,
+                    first_up=first_up.get((day, name)),
+                    last_down=last_down.get((day, name)),
                 )
             )
         day += dt.timedelta(days=1)
@@ -66,7 +108,7 @@ def report_rows(
 
 def has_activity(rows: List[Row]) -> bool:
     """Есть ли в отчёте хотя бы один зафиксированный переход."""
-    return any(row[3] or row[4] for row in rows)
+    return any(row.first_up or row.last_down for row in rows)
 
 
 def period_label(start: dt.date, end: dt.date) -> str:
@@ -103,27 +145,29 @@ def write_xlsx(rows: List[Row], target: str | Path | BinaryIO) -> Any:
         cell.alignment = Alignment(horizontal="center", vertical="center")
         cell.border = border
 
-    for number, date, name, first_up, last_down in rows:
+    for row in rows:
         sheet.append(
             [
-                number,
-                date,
-                name,
-                first_up.time() if first_up else None,
-                last_down.time() if last_down else None,
+                row.number,
+                row.date,
+                row.network or None,
+                row.name,
+                row.address or None,
+                row.first_up.time() if row.first_up else None,
+                row.last_down.time() if row.last_down else None,
             ]
         )
         row_index = sheet.max_row
         sheet.cell(row_index, 2).number_format = "DD.MM.YYYY"
-        sheet.cell(row_index, 4).number_format = "HH:MM:SS"
-        sheet.cell(row_index, 5).number_format = "HH:MM:SS"
+        sheet.cell(row_index, 6).number_format = "HH:MM:SS"
+        sheet.cell(row_index, 7).number_format = "HH:MM:SS"
         for column in range(1, len(COLUMNS) + 1):
             cell = sheet.cell(row_index, column)
             cell.border = border
             if column == 1:
                 cell.alignment = Alignment(horizontal="center")
 
-    for index, width in enumerate((6, 12, 28, 20, 22), 1):
+    for index, width in enumerate((6, 12, 18, 26, 16, 20, 22), 1):
         sheet.column_dimensions[get_column_letter(index)].width = width
     sheet.freeze_panes = "A2"
     sheet.auto_filter.ref = f"A1:{get_column_letter(len(COLUMNS))}{max(1, sheet.max_row)}"
