@@ -614,6 +614,144 @@ class EventsTest(unittest.TestCase):
         self.assertEqual(storage.list_events(0.0), [(400.0, "PC", "up")])
 
 
+class ReportPeriodTest(unittest.TestCase):
+    """Разбор периода отчёта: дни, одна дата, две даты, диапазон."""
+
+    TODAY = datetime(2026, 12, 5).date()
+
+    def test_parse_report_date(self) -> None:
+        from netmon.bot import parse_report_date
+
+        self.assertEqual(parse_report_date("05.12.2026"), self.TODAY)
+        self.assertEqual(parse_report_date("5.12.26"), self.TODAY)
+        self.assertEqual(parse_report_date("2026-12-05"), self.TODAY)
+        self.assertIsNone(parse_report_date("32.12.2026"))
+        self.assertIsNone(parse_report_date("завтра"))
+
+    def test_defaults_and_days(self) -> None:
+        from netmon.bot import parse_period_args
+
+        self.assertEqual(parse_period_args([], self.TODAY), (self.TODAY, self.TODAY))
+        self.assertEqual(
+            parse_period_args(["7"], self.TODAY),
+            (datetime(2026, 11, 29).date(), self.TODAY),
+        )
+        self.assertEqual(
+            parse_period_args(["01.12.2026"], self.TODAY),
+            (datetime(2026, 12, 1).date(), datetime(2026, 12, 1).date()),
+        )
+
+    def test_two_dates_and_range(self) -> None:
+        from netmon.bot import parse_period_args
+
+        expected = (datetime(2026, 12, 1).date(), self.TODAY)
+        self.assertEqual(parse_period_args(["01.12.2026", "05.12.2026"], self.TODAY), expected)
+        self.assertEqual(parse_period_args(["01.12.2026-05.12.2026"], self.TODAY), expected)
+        self.assertEqual(parse_period_args(["01.12.2026..05.12.2026"], self.TODAY), expected)
+        self.assertEqual(
+            parse_period_args(["с", "01.12.2026", "по", "05.12.2026"], self.TODAY),
+            expected,
+        )
+
+    def test_invalid_periods(self) -> None:
+        from netmon.bot import parse_period_args
+
+        cases = [
+            ["05.12.2026", "01.12.2026"],  # конец раньше начала
+            ["06.12.2026"],               # будущая дата
+            ["01.01.2025", "05.12.2026"], # больше 366 дней
+            ["мусор"],
+            ["1", "2", "3"],
+        ]
+        for args in cases:
+            with self.subTest(args=args):
+                self.assertIsInstance(parse_period_args(args, self.TODAY), str)
+
+
+class ReportFlowTest(unittest.IsolatedAsyncioTestCase):
+    """Диалог формирования отчёта: кнопки и ввод своего периода."""
+
+    def _context(self, storage: Storage):
+        from types import SimpleNamespace
+
+        return SimpleNamespace(
+            application=SimpleNamespace(
+                bot_data={
+                    "config": Config(),
+                    "storage": storage,
+                    "clock": Clock("07:00-22:30"),
+                }
+            ),
+            args=[],
+            user_data={},
+        )
+
+    async def test_no_args_shows_period_keyboard(self) -> None:
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        from netmon.bot import cmd_report
+
+        context = self._context(make_storage(self))
+        message = SimpleNamespace(reply_text=AsyncMock())
+        update = SimpleNamespace(
+            message=message, effective_user=SimpleNamespace(id=1)
+        )
+        await cmd_report(update, context)
+
+        keyboard = message.reply_text.await_args.kwargs["reply_markup"]
+        self.assertEqual(
+            [button.callback_data for row in keyboard.inline_keyboard for button in row],
+            ["report:today", "report:yesterday", "report:7", "report:30", "report:custom"],
+        )
+
+    async def test_custom_period_asks_start_then_end(self) -> None:
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        from netmon.bot import on_report_date, on_report_period
+
+        context = self._context(make_storage(self))
+        query = SimpleNamespace(
+            data="report:custom",
+            answer=AsyncMock(),
+            edit_message_text=AsyncMock(),
+            message=SimpleNamespace(reply_text=AsyncMock(), reply_document=AsyncMock()),
+        )
+        await on_report_period(
+            SimpleNamespace(
+                callback_query=query, effective_user=SimpleNamespace(id=1)
+            ),
+            context,
+        )
+        self.assertEqual(context.user_data["report_period"], {"step": "start"})
+        self.assertIn("начальную дату", query.edit_message_text.await_args.args[0])
+
+        start_message = SimpleNamespace(text="01.12.2026", reply_text=AsyncMock())
+        await on_report_date(SimpleNamespace(message=start_message), context)
+        self.assertEqual(context.user_data["report_period"]["step"], "end")
+        self.assertIn("конечную дату", start_message.reply_text.await_args.args[0])
+
+        end_message = SimpleNamespace(text="05.12.2026", reply_text=AsyncMock())
+        await on_report_date(SimpleNamespace(message=end_message), context)
+        self.assertNotIn("report_period", context.user_data)
+        self.assertIn("не зафиксировано", end_message.reply_text.await_args.args[0])
+
+    async def test_cancel_stops_dialog(self) -> None:
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        from netmon.bot import on_report_date
+
+        context = self._context(make_storage(self))
+        context.user_data["report_period"] = {"step": "start"}
+        message = SimpleNamespace(text="отмена", reply_text=AsyncMock())
+        await on_report_date(SimpleNamespace(message=message), context)
+
+        self.assertNotIn("report_period", context.user_data)
+        self.assertIn("отменено", message.reply_text.await_args.args[0])
+
+
 class ReportTest(unittest.TestCase):
     DAY1 = datetime(2026, 3, 10)
     DAY2 = datetime(2026, 3, 11)
@@ -951,7 +1089,7 @@ class AppBuildTest(unittest.TestCase):
         config = Config()
         config.telegram.token = "123456:TESTTOKEN"
         app = create_app(config, make_storage(self))
-        self.assertEqual(len(app.handlers[0]), 18)
+        self.assertEqual(len(app.handlers[0]), 20)
 
         names = [command.command for command in COMMANDS]
         self.assertIn("report", names)

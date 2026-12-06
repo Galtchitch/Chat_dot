@@ -10,9 +10,16 @@ import ipaddress
 import logging
 import os
 from pathlib import Path
+import re
 import time
 
-from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import (
+    BotCommand,
+    ForceReply,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Update,
+)
 from telegram.constants import ParseMode
 from telegram.error import TelegramError
 from telegram.ext import (
@@ -21,6 +28,8 @@ from telegram.ext import (
     CommandHandler,
     ContextTypes,
     Defaults,
+    MessageHandler,
+    filters,
 )
 
 from .checks import check as run_check
@@ -38,7 +47,7 @@ log = logging.getLogger("netmon.bot")
 COMMANDS = [
     BotCommand("status", "Состояние узлов по сетям"),
     BotCommand("down", "Только недоступные узлы"),
-    BotCommand("report", "Отчёт Excel: включения и выключения по дням"),
+    BotCommand("report", "Отчёт Excel за выбранный период"),
     BotCommand("check", "Проверить сейчас: /check [имя|адрес]"),
     BotCommand("scan", "Найти узлы в подсети: /scan [сеть|CIDR]"),
     BotCommand("scan_add", "Найти и добавить узлы: /scan_add [сеть|CIDR]"),
@@ -69,13 +78,14 @@ HELP_TEXT = (
     "/group имя пк|сайт — перевести узел в другую группу\n"
     "/disable имя, /enable имя — пауза и возобновление проверок\n"
     "/mute, /unmute — отключить и включить оповещения\n"
-    "/report [дней] — отчёт Excel: первое включение и последнее выключение по дням\n"
+    "/report [дней] или /report ДД.ММ.ГГГГ ДД.ММ.ГГГГ — отчёт Excel за период\n"
     "/id — ID чата и пользователя\n"
     "/settings — какие настройки загружены и из какого файла\n\n"
     "Примеры:\n"
     "<code>/add router 192.168.124.1</code>\n"
     "<code>/add nas 192.168.147.10 tcp 445</code>\n"
     "<code>/scan Склад</code>\n"
+    "<code>/report 01.12.2026 05.12.2026</code>\n"
 )
 
 # --------------------------------------------------------------------- утилиты
@@ -251,28 +261,120 @@ async def cmd_settings(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     await update.message.reply_text(_settings_text(config, clock, storage))
 
 
-async def cmd_report(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Отчёт в Excel: первое включение и последнее выключение по дням."""
-    config: Config = context.application.bot_data["config"]
-    storage: Storage = context.application.bot_data["storage"]
-    clock: Clock = context.application.bot_data["clock"]
+REPORT_MAX_DAYS = 366
 
-    days = 1
-    if context.args:
+#: Дата в формате ДД.ММ.ГГГГ, ДД.ММ.ГГ, ДД/ММ/ГГГГ или ГГГГ-ММ-ДД.
+_REPORT_DATE = r"(?:\d{1,2}[.\-/]\d{1,2}[.\-/]\d{2,4}|\d{4}-\d{2}-\d{2})"
+
+_REPORT_DATE_RE = re.compile(r"^(\d{1,2})[.\-/](\d{1,2})[.\-/](\d{2}|\d{4})$")
+
+_REPORT_RANGE_RE = re.compile(
+    rf"^({_REPORT_DATE})\s*(?:\.\.|[-—–])\s*({_REPORT_DATE})$"
+)
+
+_REPORT_USAGE = (
+    "Формат: /report [дней] или /report ДД.ММ.ГГГГ ДД.ММ.ГГГГ\n"
+    "Например: /report 7 — за 7 дней, "
+    "/report 01.12.2026 05.12.2026 — за период."
+)
+
+
+def parse_report_date(text: str) -> dt.date | None:
+    """Разобрать дату отчёта: ДД.ММ.ГГГГ (в том числе с «/» или «-»)."""
+    value = (text or "").strip()
+    match = _REPORT_DATE_RE.match(value)
+    if match:
+        day, month, year = (int(part) for part in match.groups())
+        if year < 100:
+            year += 2000
         try:
-            days = int(context.args[0])
+            return dt.date(year, month, day)
         except ValueError:
-            await update.message.reply_text(
-                "Формат: /report [дней]\nНапример: /report 7 — за последние 7 дней."
-            )
-            return
-    days = max(1, min(days, 366))
+            return None
+    try:
+        return dt.date.fromisoformat(value)
+    except ValueError:
+        return None
 
-    end = clock.moment().date()
-    start = end - dt.timedelta(days=days - 1)
+
+def parse_period_args(
+    args: list[str], today: dt.date
+) -> tuple[dt.date, dt.date] | str:
+    """Разобрать аргументы /report: число дней, дата или две даты.
+
+    Возвращает границы периода включительно или текст ошибки для пользователя.
+    """
+    words = [
+        word
+        for word in (arg.strip() for arg in args)
+        if word and word.lower() not in ("с", "по", "from", "to")
+    ]
+    if not words:
+        return today, today
+
+    if len(words) == 1 and words[0].isdigit():
+        days = max(1, min(int(words[0]), REPORT_MAX_DAYS))
+        return today - dt.timedelta(days=days - 1), today
+
+    if len(words) == 1:
+        # «01.12.2026-05.12.2026» или «01.12.2026..05.12.2026».
+        match = _REPORT_RANGE_RE.match(words[0])
+        if match:
+            words = [match.group(1), match.group(2)]
+
+    if len(words) == 1:
+        single = parse_report_date(words[0])
+        if single is None:
+            return _REPORT_USAGE
+        start = end = single
+    elif len(words) == 2:
+        start, end = parse_report_date(words[0]), parse_report_date(words[1])
+        if start is None or end is None:
+            return _REPORT_USAGE
+    else:
+        return _REPORT_USAGE
+
+    if end < start:
+        return (
+            f"Конечная дата ({end:%d.%m.%Y}) раньше начальной "
+            f"({start:%d.%m.%Y})."
+        )
+    if end > today:
+        return f"Конечная дата позже сегодняшней. Укажите дату не позже {today:%d.%m.%Y}."
+    if (end - start).days + 1 > REPORT_MAX_DAYS:
+        return f"Максимальный период отчёта — {REPORT_MAX_DAYS} дней."
+    return start, end
+
+
+def _report_keyboard() -> InlineKeyboardMarkup:
+    """Кнопки быстрого выбора периода отчёта."""
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("Сегодня", callback_data="report:today"),
+                InlineKeyboardButton("Вчера", callback_data="report:yesterday"),
+            ],
+            [
+                InlineKeyboardButton("7 дней", callback_data="report:7"),
+                InlineKeyboardButton("30 дней", callback_data="report:30"),
+            ],
+            [InlineKeyboardButton("📅 Свой период", callback_data="report:custom")],
+        ]
+    )
+
+
+async def _send_report(
+    message,
+    storage: Storage,
+    config: Config,
+    clock: Clock,
+    start: dt.date,
+    end: dt.date,
+) -> None:
+    """Собрать отчёт за период и отправить его файлом .xlsx."""
     rows = report_rows(storage, start, end, clock.timezone, config.networks)
     if not has_activity(rows):
-        await update.message.reply_text(
+        await message.reply_text(
             f"За {period_label(start, end)} включений и выключений не зафиксировано.\n"
             "История ведётся с момента запуска этой версии."
         )
@@ -283,13 +385,13 @@ async def cmd_report(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     try:
         write_xlsx(rows, buffer, period=period_label(start, end), generated_at=now)
     except ImportError:
-        await update.message.reply_text(
+        await message.reply_text(
             "Для отчётов нужен пакет openpyxl:\n<code>pip install openpyxl</code>"
         )
         return
     buffer.seek(0)
     transitions = sum(1 for row in rows if row.first_up or row.last_down)
-    await update.message.reply_document(
+    await message.reply_document(
         document=buffer,
         filename=file_name(start, end),
         caption=(
@@ -297,6 +399,119 @@ async def cmd_report(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
             f"переходов {transitions}\nСформирован {now:%d.%m.%Y %H:%M}"
         ),
     )
+
+
+async def cmd_report(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Отчёт в Excel: первое включение и последнее выключение по дням."""
+    config: Config = context.application.bot_data["config"]
+    storage: Storage = context.application.bot_data["storage"]
+    clock: Clock = context.application.bot_data["clock"]
+
+    if not context.args:
+        await update.message.reply_text(
+            "За какой период сформировать отчёт?",
+            reply_markup=_report_keyboard(),
+        )
+        return
+
+    period = parse_period_args(context.args, clock.moment().date())
+    if isinstance(period, str):
+        await update.message.reply_text(period)
+        return
+    start, end = period
+    await _send_report(update.message, storage, config, clock, start, end)
+
+
+async def on_report_period(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Обработать кнопки выбора периода отчёта."""
+    query = update.callback_query
+    await query.answer()
+    config: Config = context.application.bot_data["config"]
+    storage: Storage = context.application.bot_data["storage"]
+    clock: Clock = context.application.bot_data["clock"]
+    action = (query.data or "").split(":", 1)[-1]
+    today = clock.moment().date()
+
+    if action == "custom":
+        context.user_data["report_period"] = {"step": "start"}
+        await query.edit_message_text(
+            "Введите начальную дату в формате ДД.ММ.ГГГГ, например 01.12.2026.\n"
+            "Отмена — отправьте слово «отмена».",
+            reply_markup=ForceReply(selective=True),
+        )
+        return
+
+    if action == "today":
+        start = end = today
+    elif action == "yesterday":
+        start = end = today - dt.timedelta(days=1)
+    else:
+        try:
+            days = int(action)
+        except ValueError:
+            days = 1
+        days = max(1, min(days, REPORT_MAX_DAYS))
+        start = today - dt.timedelta(days=days - 1)
+        end = today
+
+    await query.edit_message_text(f"Период: {period_label(start, end)}")
+    await _send_report(query.message, storage, config, clock, start, end)
+
+
+async def on_report_date(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Принять начальную и конечную дату для отчёта за свой период."""
+    state = context.user_data.get("report_period")
+    message = update.message
+    if not state or message is None:
+        return
+
+    text = (message.text or "").strip()
+    if text.lower() in ("отмена", "cancel"):
+        context.user_data.pop("report_period", None)
+        await message.reply_text("Формирование отчёта отменено.")
+        return
+
+    config: Config = context.application.bot_data["config"]
+    storage: Storage = context.application.bot_data["storage"]
+    clock: Clock = context.application.bot_data["clock"]
+    today = clock.moment().date()
+
+    value = parse_report_date(text)
+    if value is None:
+        await message.reply_text(
+            "Не понял дату. Введите её в формате ДД.ММ.ГГГГ, например 05.12.2026.\n"
+            "Отмена — слово «отмена»."
+        )
+        return
+    if value > today:
+        await message.reply_text(
+            f"Дата позже сегодняшней. Введите дату не позже {today:%d.%m.%Y}."
+        )
+        return
+
+    if state.get("step") != "end":
+        state["step"] = "end"
+        state["start"] = value
+        await message.reply_text(
+            f"Начало периода: {value:%d.%m.%Y}.\n"
+            "Теперь введите конечную дату (ДД.ММ.ГГГГ) — или «отмена».",
+            reply_markup=ForceReply(selective=True),
+        )
+        return
+
+    start = state["start"]
+    if value < start:
+        await message.reply_text(
+            f"Конечная дата раньше начальной ({start:%d.%m.%Y}). "
+            "Введите конечную дату ещё раз — или «отмена»."
+        )
+        return
+    if (value - start).days + 1 > REPORT_MAX_DAYS:
+        await message.reply_text(f"Максимальный период отчёта — {REPORT_MAX_DAYS} дней.")
+        return
+
+    context.user_data.pop("report_period", None)
+    await _send_report(message, storage, config, clock, start, value)
 
 
 async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -829,6 +1044,7 @@ def create_app(config: Config, storage: Storage) -> Application:
     app.add_handler(CommandHandler("id", cmd_id))
     app.add_handler(CommandHandler("settings", cmd_settings))
     app.add_handler(CommandHandler("report", cmd_report))
+    app.add_handler(CallbackQueryHandler(on_report_period, pattern=r"^report:"))
     app.add_handler(CommandHandler(["status", "list", "hosts"], cmd_status))
     app.add_handler(CommandHandler("down", cmd_down))
     app.add_handler(CommandHandler(["check", "test"], cmd_check))
@@ -842,6 +1058,7 @@ def create_app(config: Config, storage: Storage) -> Application:
     app.add_handler(CommandHandler(["disable", "pause"], cmd_disable))
     app.add_handler(CommandHandler("mute", cmd_mute))
     app.add_handler(CommandHandler("unmute", cmd_unmute))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_report_date))
     app.add_error_handler(on_error)
     return app
 
