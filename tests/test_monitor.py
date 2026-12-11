@@ -1221,6 +1221,70 @@ class AddFlowTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("устарела", query.edit_message_text.await_args.args[0])
 
 
+class ErrorHandlerTest(unittest.IsolatedAsyncioTestCase):
+    """Сетевые сбои — короткая строка в журнале, без трассировки."""
+
+    async def test_polling_network_error_is_warning(self) -> None:
+        from types import SimpleNamespace
+
+        from telegram.error import NetworkError
+
+        from netmon.bot import on_error
+
+        with self.assertLogs("netmon.bot", level="WARNING") as captured:
+            await on_error(
+                None, SimpleNamespace(error=NetworkError("httpx.ReadError:"))
+            )
+
+        record = captured.records[0]
+        self.assertEqual(record.levelname, "WARNING")
+        self.assertIsNone(record.exc_info, "трассировка для обрыва связи не нужна")
+        self.assertIn("ReadError", record.getMessage())
+
+    async def test_reply_network_error_is_warning(self) -> None:
+        from types import SimpleNamespace
+
+        from telegram.error import NetworkError
+
+        from netmon.bot import on_error
+
+        with self.assertLogs("netmon.bot", level="WARNING") as captured:
+            await on_error(
+                SimpleNamespace(), SimpleNamespace(error=NetworkError("Bad Gateway"))
+            )
+
+        self.assertIsNone(captured.records[0].exc_info)
+        self.assertIn("при ответе", captured.records[0].getMessage())
+
+    async def test_real_error_keeps_traceback(self) -> None:
+        from types import SimpleNamespace
+
+        from netmon.bot import on_error
+
+        error = ValueError("boom")
+        with self.assertLogs("netmon.bot", level="ERROR") as captured:
+            await on_error(SimpleNamespace(), SimpleNamespace(error=error))
+
+        record = captured.records[0]
+        self.assertEqual(record.levelname, "ERROR")
+        self.assertIsNotNone(record.exc_info)
+
+    async def test_retry_after_is_warning(self) -> None:
+        from datetime import timedelta
+        from types import SimpleNamespace
+
+        from telegram.error import RetryAfter
+
+        from netmon.bot import on_error
+
+        with self.assertLogs("netmon.bot", level="WARNING") as captured:
+            await on_error(
+                SimpleNamespace(), SimpleNamespace(error=RetryAfter(timedelta(seconds=7)))
+            )
+
+        self.assertIn("7", captured.records[0].getMessage())
+
+
 # ------------------------------------------------------------- группировка
 
 

@@ -21,7 +21,7 @@ from telegram import (
     Update,
 )
 from telegram.constants import ParseMode
-from telegram.error import TelegramError
+from telegram.error import NetworkError, RetryAfter, TelegramError
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -939,7 +939,25 @@ async def cmd_scan_add(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
 
 async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
-    log.exception("Ошибка при обработке обновления", exc_info=context.error)
+    """Ошибки опроса Telegram и обработчиков команд.
+
+    Обрывы связи (httpx.ReadError, 502, таймауты) — не сбой бота: клиент
+    повторяет запрос сам, поэтому в журнал пишется одна строка без
+    трассировки. Настоящие ошибки логируются с трассировкой.
+    """
+    error = context.error
+    if isinstance(error, NetworkError):
+        if update is None:
+            log.warning("Сбой связи с Telegram при опросе: %s — повторяю автоматически", error)
+        else:
+            log.warning("Сбой связи с Telegram при ответе: %s", error)
+        return
+    if isinstance(error, RetryAfter):
+        retry = error.retry_after
+        seconds = int(retry.total_seconds()) if hasattr(retry, "total_seconds") else int(retry)
+        log.warning("Telegram просит подождать %s с перед отправкой", seconds)
+        return
+    log.error("Ошибка при обработке обновления", exc_info=error)
 
 
 # ------------------------------------------------------------------ сборка
